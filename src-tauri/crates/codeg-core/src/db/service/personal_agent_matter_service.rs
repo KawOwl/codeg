@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::personal_agent_message_service::{stored_event_key, LIVE_MESSAGE_STATES};
-use super::personal_agent_service::scoped_source_key;
+use super::personal_agent_service::{clear_steer, scoped_source_key};
 use crate::db::entities::personal_agent as agent;
 use crate::db::entities::personal_agent_batch::{self as batch, BatchStatus};
 use crate::db::entities::personal_agent_event::{self as event, EventState};
@@ -31,6 +31,7 @@ use crate::db::entities::personal_agent_message::{self as message, MessageState}
 use crate::db::entities::personal_agent_notice::{self as notice, NoticeState};
 use crate::db::entities::personal_agent_timeline::{self as timeline, OwnerStatus};
 use crate::db::error::DbError;
+use crate::models::personal_agent::TurnAt;
 
 /// How long the owner has to take an act back.
 pub const UNDO_WINDOW_SECS: i64 = 600;
@@ -1097,8 +1098,14 @@ pub async fn claim_owner_row_for_steering(
     Ok(res.rows_affected == 1)
 }
 
-/// How a hand-over of owner row `row_id` to the turn in flight came out
-/// (`folded`), in one transaction: folded, it is the turn's for sure
+/// Whether the turn took the message and, for a turn with a reply, where.
+pub enum Steer {
+    Folded(Option<TurnAt>),
+    Refused,
+}
+
+/// How a hand-over of owner row `row_id` to the turn in flight came out,
+/// in one transaction: folded, it is the turn's for sure
 /// (`merged`) — and settles its question as its turn did if that ended
 /// meanwhile; not folded, it goes back in the queue unread (from "answered"
 /// too, when the turn ended meanwhile: nothing of it reached the agent) —
@@ -1112,7 +1119,7 @@ pub async fn settle_steer(
     conn: &DatabaseConnection,
     row_id: i32,
     batch_id: i32,
-    folded: bool,
+    steer: Steer,
 ) -> Result<RowsMoved, DbError> {
     let txn = conn.begin().await?;
     write_first(&txn).await?;
@@ -1121,49 +1128,44 @@ pub async fn settle_steer(
         .await?
         .filter(|r| {
             let data = row_data(r);
-            data[STEER_CLAIM].as_i64() == Some(i64::from(batch_id))
-                || (!folded && r.batch_id == Some(batch_id) && data[MERGED].as_bool() == Some(true))
+            r.batch_id == Some(batch_id)
+                && (data[STEER_CLAIM].as_i64() == Some(i64::from(batch_id))
+                    || (matches!(steer, Steer::Refused) && data[MERGED].as_bool() == Some(true)))
         })
     else {
         txn.rollback().await?;
         return Ok(RowsMoved::default());
     };
-    let now = Utc::now();
-    let mut data = row_data(&row);
-    if let Some(map) = data.as_object_mut() {
-        map.remove(STEER_CLAIM);
-        if folded {
-            map.insert(MERGED.into(), true.into());
-        } else {
-            map.remove(MERGED);
-        }
-    }
-    let batch_status = match row.batch_id {
-        Some(b) => batch::Entity::find_by_id(b).one(&txn).await?.map(|b| b.status),
-        None => None,
-    };
     let mut update = timeline::Entity::update_many()
-        .col_expr(timeline::Column::Data, Expr::value(Some(data.to_string())))
-        .col_expr(timeline::Column::UpdatedAt, Expr::value(now))
+        .col_expr(timeline::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(timeline::Column::Id.eq(row_id));
-    let how = if folded {
-        match batch_status {
+    let how = if let Steer::Folded(at) = steer {
+        let mut data = row_data(&row);
+        if let Some(map) = data.as_object_mut() {
+            map.remove(STEER_CLAIM);
+            map.insert(MERGED.into(), true.into());
+        }
+        update = update
+            .col_expr(timeline::Column::Data, Expr::value(Some(data.to_string())))
+            .col_expr(timeline::Column::TurnReplyId, Expr::value(at.map(|t| t.reply)))
+            .col_expr(timeline::Column::TurnStep, Expr::value(at.map(|t| t.n as i32)));
+        match batch::Entity::find_by_id(batch_id).one(&txn).await?.map(|b| b.status) {
             Some(BatchStatus::Running) | None => AnswerMove::Keep,
             Some(BatchStatus::Completed) => AnswerMove::Close,
             Some(_) => AnswerMove::Revert,
         }
-    } else if row.status == Some(OwnerStatus::Interrupted) {
-        AnswerMove::Revert
     } else {
-        if matches!(row.status, Some(OwnerStatus::Delivered | OwnerStatus::Answered)) {
-            update = update
-                .col_expr(timeline::Column::Status, Expr::value(OwnerStatus::Queued))
-                .col_expr(
-                    timeline::Column::ReadAt,
-                    Expr::value(None::<DateTime<Utc>>),
-                );
+        update = clear_steer(update);
+        if row.status == Some(OwnerStatus::Interrupted) {
+            AnswerMove::Revert
+        } else {
+            if matches!(row.status, Some(OwnerStatus::Delivered | OwnerStatus::Answered)) {
+                update = update
+                    .col_expr(timeline::Column::Status, Expr::value(OwnerStatus::Queued))
+                    .col_expr(timeline::Column::ReadAt, Expr::value(None::<DateTime<Utc>>));
+            }
+            AnswerMove::Keep
         }
-        AnswerMove::Keep
     };
     update.exec(&txn).await?;
     let mut items = Vec::new();
@@ -1192,7 +1194,6 @@ pub async fn settle_stranded_owner_rows(
     conn: &DatabaseConnection,
     bot: i32,
 ) -> Result<RowsMoved, DbError> {
-    use super::personal_agent_service::ReadMark;
     let mut out = RowsMoved::default();
     let rows = timeline::Entity::find()
         .filter(timeline::Column::BotId.eq(bot))
@@ -1230,20 +1231,21 @@ pub async fn settle_stranded_owner_rows(
         };
         let txn = conn.begin().await?;
         write_first(&txn).await?;
-        let mut data = row_data(&r);
-        if !sure {
+        let mut update = timeline::Entity::update_many()
+            .col_expr(timeline::Column::Status, Expr::value(to))
+            .col_expr(timeline::Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(timeline::Column::Id.eq(r.id))
+            .filter(timeline::Column::BatchId.eq(b))
+            .filter(timeline::Column::Status.eq(r.status));
+        if to == OwnerStatus::Queued {
+            update = clear_steer(update)
+                .col_expr(timeline::Column::ReadAt, Expr::value(None::<DateTime<Utc>>));
+        } else if !sure {
+            let mut data = row_data(&r);
             if let Some(map) = data.as_object_mut() {
                 map.remove(STEER_CLAIM);
             }
-        }
-        let mut update = timeline::Entity::update_many()
-            .col_expr(timeline::Column::Status, Expr::value(to))
-            .col_expr(timeline::Column::Data, Expr::value(Some(data.to_string())))
-            .col_expr(timeline::Column::UpdatedAt, Expr::value(Utc::now()))
-            .filter(timeline::Column::Id.eq(r.id))
-            .filter(timeline::Column::Status.eq(r.status));
-        if matches!(read_mark(to), ReadMark::Unread) {
-            update = update.col_expr(timeline::Column::ReadAt, Expr::value(None::<DateTime<Utc>>));
+            update = update.col_expr(timeline::Column::Data, Expr::value(Some(data.to_string())));
         }
         if update.exec(&txn).await?.rows_affected != 1 {
             txn.rollback().await?;
@@ -1288,15 +1290,6 @@ pub async fn settle_stranded_owner_rows(
         txn.commit().await?;
     }
     Ok(out)
-}
-
-/// How a move to `to` marks an owner row read.
-fn read_mark(to: OwnerStatus) -> super::personal_agent_service::ReadMark {
-    use super::personal_agent_service::ReadMark;
-    match to {
-        OwnerStatus::Queued => ReadMark::Unread,
-        _ => ReadMark::Keep,
-    }
 }
 
 /// What linking an answer to a question wrote.

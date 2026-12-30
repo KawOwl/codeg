@@ -37,7 +37,7 @@ use codeg_acp::sources::start::{self, Start};
 use codeg_acp::sources::stops;
 use codeg_protocol::agent::{AgentInstanceId, Picked};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::MissedTickBehavior;
 
 use super::cards::{self, ItemLine, OwnerLine, RecentLine};
@@ -50,6 +50,7 @@ use crate::acp::delegation::types::AgentDelegationDefaults;
 use crate::acp::error::AcpError;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::reply_turn::{ReplySnapshot, ReplyStep};
+use crate::acp::session_state::SessionState;
 use crate::acp::types::TurnCompletionOrigin;
 use crate::acp::types::{AcpEvent, ConnectionStatus, EventEnvelope, PromptInputBlock};
 use crate::db::entities::personal_agent::{self as agent_entity, BotKind};
@@ -57,7 +58,7 @@ use crate::db::entities::personal_agent_batch::{BatchKind, BatchStatus, BatchTri
 use crate::db::entities::personal_agent_item::ItemStatus;
 use crate::db::entities::personal_agent_segment::{self as segment_entity, SegmentReason};
 use crate::db::entities::personal_agent_timeline::{OwnerStatus, TimelineKind};
-use crate::db::service::personal_agent_matter_service as matter_svc;
+use crate::db::service::personal_agent_matter_service::{self as matter_svc, Steer};
 use crate::db::service::personal_agent_message_service as msvc;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{NewRow, ReadMark};
@@ -104,7 +105,7 @@ const QUOTE_EXCERPT_CHARS: usize = 200;
 /// within the time a refusal takes
 /// ([`crate::acp::feedback::STEER_REFUSAL_WAIT`]).
 async fn steer_refusal(
-    state: &tokio::sync::RwLock<crate::acp::session_state::SessionState>,
+    state: &RwLock<SessionState>,
     note_id: &str,
 ) -> Option<String> {
     use crate::acp::feedback::{FeedbackStatus, STEER_REFUSAL_WAIT};
@@ -457,14 +458,14 @@ impl Settled {
     }
 }
 
-/// A delivery's reply as it stood when its end was decided — taken then, not
-/// when it is settled: by then the next turn may have started on the
-/// connection.
+/// A delivery's own reply when its end was decided. Keep the state it
+/// came from too: a steer may still be refused while settlement waits,
+/// even if the connection has left the manager by then.
 #[derive(Debug, Clone)]
 enum ReplyCapture {
     /// The connection's own copy (every event applied, the last ones the
     /// engine had not read yet included).
-    Live(Box<ReplySnapshot>),
+    Live(Box<ReplySnapshot>, Arc<RwLock<SessionState>>),
     /// None to be had (the connection's state is gone): the last checkpoint
     /// on the reply row stands.
     Checkpoint,
@@ -474,6 +475,7 @@ enum ReplyCapture {
 #[derive(Debug, Clone, Default)]
 struct ReplyContent {
     text: String,
+    ver: Option<u64>,
     last_text_n: Option<u32>,
     step_count: u32,
     quotes: Vec<i64>,
@@ -493,6 +495,7 @@ impl ReplyContent {
     fn from_snapshot(s: &ReplySnapshot) -> Self {
         Self {
             text: s.last_text.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+            ver: Some(s.ver),
             last_text_n: s.last_text.as_ref().map(|t| t.n),
             step_count: s.step_count,
             quotes: s.quotes.clone(),
@@ -509,6 +512,7 @@ impl ReplyContent {
             .unwrap_or_default();
         let last = data.get("last_text");
         Self {
+            ver: data["ver"].as_u64(),
             text: last
                 .and_then(|t| t.get("text"))
                 .and_then(|t| t.as_str())
@@ -638,8 +642,8 @@ pub struct PersonalAgentEngine {
     pump_lock: Mutex<()>,
     /// Serializes setting the brain's options on its connection.
     options_lock: Mutex<()>,
-    /// Serializes handing the owner's messages to a turn whose agent gives no
-    /// receipt: in the order they were written.
+    /// Serializes handing messages to a turn and taking the turn to settle it.
+    /// Taken after `pump_lock` when both are needed, never the other way round.
     steer_lock: Mutex<()>,
     /// Serializes starting queued dispatches.
     pub(super) dispatch_lock: Mutex<()>,
@@ -1596,7 +1600,7 @@ impl PersonalAgentEngine {
                 let snapshot = state.read().await.reply_turns.snapshot(&token);
                 match snapshot {
                     Some(s) if s.completed_seq == Some(env.seq) => {
-                        self.finish_turn(end, Some(env.seq), ReplyCapture::Live(Box::new(s)))
+                        self.finish_turn(end, Some(env.seq), ReplyCapture::Live(Box::new(s), state))
                             .await;
                     }
                     // Sealed by an earlier completion the bus dropped: the
@@ -1604,7 +1608,7 @@ impl PersonalAgentEngine {
                     // said how.
                     Some(s) if s.completed_seq.is_some_and(|sealed| sealed < env.seq) => {
                         let end = TurnEnd::Completed(s.stop_reason.clone());
-                        self.finish_turn(end, Some(env.seq), ReplyCapture::Live(Box::new(s)))
+                        self.finish_turn(end, Some(env.seq), ReplyCapture::Live(Box::new(s), state))
                             .await;
                     }
                     _ => {}
@@ -2218,7 +2222,7 @@ impl PersonalAgentEngine {
                 Some(token) => s
                     .reply_turns
                     .snapshot(token)
-                    .map(|r| ReplyCapture::Live(Box::new(r)))
+                    .map(|r| ReplyCapture::Live(Box::new(r), state.clone()))
                     .unwrap_or(ReplyCapture::Checkpoint),
                 None => ReplyCapture::Checkpoint,
             };
@@ -2244,7 +2248,7 @@ impl PersonalAgentEngine {
             // everything already emitted so the late event settles nothing.
             // A sealed reply knows how its turn stopped.
             let stop = match &capture {
-                ReplyCapture::Live(s) => s.stop_reason.clone(),
+                ReplyCapture::Live(s, _) => s.stop_reason.clone(),
                 ReplyCapture::Checkpoint => None,
             };
             self.finish_turn(TurnEnd::Completed(stop), Some(seq), capture)
@@ -2312,7 +2316,7 @@ impl PersonalAgentEngine {
                 .await
                 .reply_turns
                 .snapshot(&token)
-                .map(|r| ReplyCapture::Live(Box::new(r)))
+                .map(|r| ReplyCapture::Live(Box::new(r), state.clone()))
                 .unwrap_or(ReplyCapture::Checkpoint),
             None => ReplyCapture::Checkpoint,
         }
@@ -2366,7 +2370,7 @@ impl PersonalAgentEngine {
         };
         let state = self.manager.get_state(&conn_id).await?;
         let snap = state.read().await.reply_turns.snapshot(&token)?;
-        Some(serde_json::json!({ "n": snap.step_count, "said": snap.last_text }))
+        Some(serde_json::json!({ "n": snap.step_count, "said": snap.last_text, "ver": snap.ver }))
     }
 
     /// Where a row written now stands in the turn running (§ turn order):
@@ -2579,6 +2583,7 @@ impl PersonalAgentEngine {
             "stop_reason": outcome.stop_reason,
             "error": outcome.error,
             "step_count": content.step_count,
+            "ver": content.ver,
             "last_text_n": content.last_text_n,
             "started_at": started_at,
             "finished_at": finished_at,
@@ -4769,6 +4774,9 @@ impl PersonalAgentEngine {
         {
             let _settling = self.pump_lock.lock().await;
             let turn = {
+                // Let a send in flight keep its cut or take it back. Once we
+                // take the turn, no further steer can claim a row for it.
+                let _one = self.steer_lock.lock().await;
                 let mut st = self.state.lock().await;
                 // Still the turn this end was decided for.
                 if st.turn.as_ref().is_none_or(|t| t.batch_id != expected) {
@@ -4793,9 +4801,15 @@ impl PersonalAgentEngine {
         self.nudge();
     }
 
-    async fn finish_delivery(&self, mut turn: ActiveTurn, end: TurnEnd, capture: ReplyCapture) {
+    async fn finish_delivery(&self, mut turn: ActiveTurn, end: TurnEnd, mut capture: ReplyCapture) {
         // A message the agent refused is not this turn's to answer.
-        let refused = self.take_back_refused(&turn.conn_id, turn.batch_id, &turn.steers.sent).await;
+        let state = match &capture {
+            ReplyCapture::Live(_, state) => Some(state.clone()),
+            ReplyCapture::Checkpoint => self.manager.get_state(&turn.conn_id).await,
+        };
+        let refused = self
+            .take_back_refused(state.as_deref(), turn.batch_id, &turn.steers.sent, turn.reply_token.as_deref())
+            .await;
         turn.owner_row_ids.retain(|id| !refused.contains(id));
         // The executors' questions it carried, read before its events are
         // settled or put back (7.3.1).
@@ -4804,14 +4818,18 @@ impl PersonalAgentEngine {
             TurnEnd::Completed(stop) => (stop.clone(), None),
             TurnEnd::Lost(why) => (None, Some(why.clone())),
         };
-        // The reply as it was when the end was decided; when that could not
-        // be read, what its row last recorded (at most a checkpoint behind).
+        // With no live copy, settle from the last checkpoint on the row.
         let reply_row = match turn.reply_row_id {
             Some(id) => svc::get_row(&self.db.conn, id).await.ok().flatten(),
             None => None,
         };
+        // The tick or a failed send may have taken back a cut since the
+        // completion was read, leaving no refusal for us to handle here.
+        if let ReplyCapture::Live(snap, state) = &mut capture {
+            state.read().await.reply_turns.refresh(snap);
+        }
         let content = match &capture {
-            ReplyCapture::Live(snap) => ReplyContent::from_snapshot(snap),
+            ReplyCapture::Live(snap, _) => ReplyContent::from_snapshot(snap),
             ReplyCapture::Checkpoint => {
                 if turn.reply_token.is_some() {
                     tracing::info!(target: "codeg_lib::personal_agent::engine", 
@@ -4868,7 +4886,7 @@ impl PersonalAgentEngine {
         // handed by `dispatch_wait` are what its events are settled by.
         let mut reported: Vec<i32> = Vec::new();
         if let Some(row) = reply_row {
-            if let (ReplyCapture::Live(snap), Some(row_id)) = (&capture, turn.reply_row_id) {
+            if let (ReplyCapture::Live(snap, _), Some(row_id)) = (&capture, turn.reply_row_id) {
                 self.emit(PersonalAgentChange::Reply {
                     row_id,
                     current: snap.current.clone(),
@@ -4922,10 +4940,8 @@ impl PersonalAgentEngine {
             )
             .await;
         }
-        if let Some(token) = turn.reply_token.as_deref() {
-            if let Some(state) = self.manager.get_state(&turn.conn_id).await {
-                state.write().await.reply_turns.release(token);
-            }
+        if let (Some(token), Some(state)) = (turn.reply_token.as_deref(), state) {
+            state.write().await.reply_turns.release(token);
         }
 
         // A team list it carried and did not see through: what the agent
@@ -5611,7 +5627,6 @@ impl PersonalAgentEngine {
         if !data.is_empty() {
             row.data = Some(serde_json::Value::Object(data));
         }
-        self.place_in_turn(&mut row).await;
         let written = match (reply_to, reply_data) {
             // An answer to one of the assistant's questions.
             (_, None) if answers.is_some() => {
@@ -5866,6 +5881,7 @@ impl PersonalAgentEngine {
                 let _ = self.steer_row(&row, blocks, &into).await;
             }
         } else {
+            let _one = self.steer_lock.lock().await;
             let _ = self.steer_row(&row, blocks, &into).await;
         }
         match svc::get_row(&self.db.conn, row.id).await.ok().flatten() {
@@ -5918,17 +5934,20 @@ impl PersonalAgentEngine {
     /// not once one is refused, unless it is not tried again. With
     /// `steer_lock` held.
     async fn steer_waiting(&self, into: &SteerInto, before: Option<(i32, Option<&str>)>) -> bool {
-        let sent = {
+        let (sent, token) = {
             let st = self.state.lock().await;
             match st.turn.as_ref().filter(|t| t.batch_id == into.batch_id) {
-                Some(t) => t.steers.sent.clone(),
+                Some(t) => (t.steers.sent.clone(), t.reply_token.clone()),
                 None => return false,
             }
         };
         // Refused since they were taken for folded: queued again.
-        let refused = self.take_back_refused(&into.conn_id, into.batch_id, &sent).await;
+        let state = self.manager.get_state(&into.conn_id).await;
+        let refused = self
+            .take_back_refused(state.as_deref(), into.batch_id, &sent, token.as_deref())
+            .await;
         // As in `fold_into_turn`: not counted while a permission is up.
-        let permission = match self.manager.get_state(&into.conn_id).await {
+        let permission = match state {
             Some(s) => s.read().await.pending_permission.is_some(),
             None => false,
         };
@@ -6027,18 +6046,41 @@ impl PersonalAgentEngine {
         self.nudge();
     }
 
+    /// A refusal can be the last thing heard from a turn for a long time.
+    /// Replace both copies the page draws from, even without another delta.
+    async fn take_back_cuts(
+        &self,
+        state: &RwLock<SessionState>,
+        token: &str,
+        rows: &[i32],
+    ) {
+        let Some(snap) = state.write().await.reply_turns.refuse_steers(token, rows) else {
+            return;
+        };
+        if let Some((row_id, _, _)) = self.reply_in_flight().await.filter(|(_, t, _)| t == token) {
+            self.emit(PersonalAgentChange::Reply {
+                row_id,
+                current: snap.current.clone(),
+                texts: snap.texts.clone(),
+                ver: snap.ver,
+            });
+            self.checkpoint_reply(row_id, &snap).await;
+        }
+    }
+
     /// The rows of `sent` the agent refused after all, put back in the queue:
     /// nothing of them reached it.
     async fn take_back_refused(
         &self,
-        conn_id: &str,
+        state: Option<&RwLock<SessionState>>,
         batch_id: i32,
         sent: &[(String, i32)],
+        token: Option<&str>,
     ) -> Vec<i32> {
         if sent.is_empty() {
             return Vec::new();
         }
-        let Some(state) = self.manager.get_state(conn_id).await else {
+        let Some(state) = state else {
             return Vec::new();
         };
         let refused: Vec<i32> = {
@@ -6052,8 +6094,11 @@ impl PersonalAgentEngine {
                 .map(|(_, row)| *row)
                 .collect()
         };
+        if let Some(token) = token.filter(|_| !refused.is_empty()) {
+            self.take_back_cuts(state, token, &refused).await;
+        }
         for row in &refused {
-            match matter_svc::settle_steer(&self.db.conn, *row, batch_id, false).await {
+            match matter_svc::settle_steer(&self.db.conn, *row, batch_id, Steer::Refused).await {
                 Ok(moved) => self.emit_moved(moved),
                 Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] refused message not put back: {e}"),
             }
@@ -6063,7 +6108,7 @@ impl PersonalAgentEngine {
 
     /// Hand the owner's queued message `row` to the turn in flight. `Ok` once
     /// it is that turn's, or another delivery's; refused, it is back in the
-    /// queue.
+    /// queue. With `steer_lock` held until the hand-over is settled.
     async fn steer_row(
         &self,
         row: &TimelineRow,
@@ -6071,10 +6116,8 @@ impl PersonalAgentEngine {
         into: &SteerInto,
     ) -> Result<(), AcpError> {
         let batch_id = into.batch_id;
-        // Claimed for the turn BEFORE it is handed over: should the turn end
-        // while the hand-over is under way, its settlement finds the row
-        // among its own (answered with it), and no pump finds it queued and
-        // sends it a second time. A hand-over that fails gives it back.
+        // Claim the row before handing it over so no delivery finds it
+        // queued and sends it a second time. A failed send gives it back.
         // One the turn has among its own already (the delivery that started
         // it took it) is the turn's as it is: neither counted twice nor
         // claimed.
@@ -6116,11 +6159,9 @@ impl PersonalAgentEngine {
         }
         let handed = self.hand_to_turn(row, blocks, into).await;
         match &handed {
-            Ok(()) => {
-                // It is the running turn's now, marked as folded in for
-                // the page — and a question it answers settles as the turn
-                // did, if it ended meanwhile.
-                match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, true).await {
+            Ok(at) => {
+                // It is the running turn's now, marked as folded in for the page.
+                match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, Steer::Folded(*at)).await {
                     Ok(moved) => self.emit_moved(moved),
                     Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] folded message not marked: {e}"),
                 }
@@ -6139,15 +6180,8 @@ impl PersonalAgentEngine {
                         }
                     }
                 }
-                // Back in the queue, unread — from "answered" too, when the
-                // turn ended well meanwhile and settled the claim with its
-                // own rows: nothing of this one reached the agent, so it
-                // simply goes next. A turn that was INTERRUPTED meanwhile
-                // left it "interrupted" with the turn's other messages, to
-                // be sent again from the page like them: that stays — the
-                // owner may already have sent it again, and a copy queued
-                // here as well would reach the agent twice.
-                match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, false).await {
+                // Nothing reached the agent. Put the message back unread.
+                match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, Steer::Refused).await {
                     Ok(moved) => self.emit_moved(moved),
                     Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] message not put back: {e}"),
                 }
@@ -6156,7 +6190,7 @@ impl PersonalAgentEngine {
         if let Some(m) = svc::get_row(&self.db.conn, row.id).await.ok().flatten() {
             self.emit_rows(vec![svc::to_row(m)]);
         }
-        handed
+        handed.map(|_| ())
     }
 
     /// Hand `row` to the turn in flight `into`, folded in as steered input —
@@ -6170,7 +6204,7 @@ impl PersonalAgentEngine {
         row: &TimelineRow,
         blocks: &[PromptInputBlock],
         into: &SteerInto,
-    ) -> Result<(), AcpError> {
+    ) -> Result<Option<TurnAt>, AcpError> {
         let conn_id = into.conn_id.as_str();
         // The question up when the message came: a later one is not skipped.
         let pending = self.question_up(conn_id).await;
@@ -6201,7 +6235,7 @@ impl PersonalAgentEngine {
         row: &TimelineRow,
         blocks: &[PromptInputBlock],
         into: &SteerInto,
-    ) -> Result<(), AcpError> {
+    ) -> Result<Option<TurnAt>, AcpError> {
         let conn_id = into.conn_id.as_str();
         let state = self
             .manager
@@ -6248,6 +6282,20 @@ impl PersonalAgentEngine {
             all.extend(blocks.iter().cloned());
             all
         });
+        // The agent can start answering before the send returns. Cut now,
+        // in the turn we claimed, and give the run back on a refusal.
+        let reply = {
+            let st = self.state.lock().await;
+            let t = st.turn.as_ref().filter(|t| t.batch_id == into.batch_id)
+                .ok_or(AcpError::NoActiveTurn)?;
+            t.reply_row_id.zip(t.reply_token.clone())
+        };
+        let at = if let Some((reply, token)) = &reply {
+            state.write().await.reply_turns.cut_for_steer(token, row.id)
+                .map(|n| TurnAt { reply: *reply, n })
+        } else {
+            None
+        };
         let note = self
             .manager
             .submit_feedback_for_turn(
@@ -6258,27 +6306,34 @@ impl PersonalAgentEngine {
                 crate::acp::prompt_admission::PromptSource::assistant(),
             )
             .await
-            .and_then(crate::acp::feedback::FeedbackSubmitOutcome::into_item)?;
-        if native.confirms_on_send() {
-            return Ok(());
-        }
-        // Kept until the turn ends: a refusal later than the wait below still
-        // puts the message back (`take_back_refused`).
-        {
-            let mut st = self.state.lock().await;
-            if let Some(t) = st.turn.as_mut().filter(|t| t.batch_id == into.batch_id) {
-                t.steers.sent.push((note.id.clone(), row.id));
+            .and_then(crate::acp::feedback::FeedbackSubmitOutcome::into_item);
+        let error = match note {
+            Err(e) => e,
+            Ok(_) if native.confirms_on_send() => return Ok(at),
+            Ok(note) => {
+                // A refusal later than the wait still puts the message back
+                // (`take_back_refused`).
+                {
+                    let mut st = self.state.lock().await;
+                    if let Some(t) = st.turn.as_mut().filter(|t| t.batch_id == into.batch_id) {
+                        t.steers.sent.push((note.id.clone(), row.id));
+                    }
+                }
+                let Some(why) = steer_refusal(&state, &note.id).await else {
+                    return Ok(at);
+                };
+                // It takes none while a permission is up.
+                if state.read().await.pending_permission.is_some() {
+                    AcpError::NoActiveTurn
+                } else {
+                    AcpError::Protocol(why)
+                }
             }
-        }
-        let Some(why) = steer_refusal(&state, &note.id).await else {
-            return Ok(());
         };
-        // It takes none while a permission is up: that says nothing of the
-        // message.
-        if state.read().await.pending_permission.is_some() {
-            return Err(AcpError::NoActiveTurn);
+        if let Some((_, token)) = reply {
+            self.take_back_cuts(&state, &token, &[row.id]).await;
         }
-        Err(AcpError::Protocol(why))
+        Err(error)
     }
 
     /// Stop the turn in flight, delivery or compaction.
