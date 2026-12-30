@@ -29,9 +29,9 @@ function row(
   }
 }
 
-const line = (id: number, n: number, said: [number, string]) =>
+const line = (id: number, n: number, said: [number, string], ver?: number) =>
   row(id, "exchange", {
-    data: { turn: { n, said: { n: said[0], text: said[1] } } },
+    data: { turn: { n, ver, said: { n: said[0], text: said[1] } } },
   })
 
 const runs = (list: { n: number; text: string }[]) =>
@@ -82,8 +82,7 @@ describe("turnTexts", () => {
     const r = row(1, "reply", {
       data: { state: "running", ver: 10, texts: [{ n: 2, text: "Second" }] },
     })
-    // A push newer than the checkpoint: its runs, and the checkpoint's it
-    // does not have.
+    // A push newer than the checkpoint carries every run so far.
     const newer = {
       current: null,
       texts: [
@@ -99,6 +98,66 @@ describe("turnTexts", () => {
     // A slow read older than what the row holds takes nothing back.
     const older = { current: null, texts: [{ n: 2, text: "Sec" }], ver: 8 }
     expect(runs(turnTexts(r, older, []))).toEqual(["2:Second"])
+  })
+
+  it("drops a rejoined suffix from the older snapshot and any lines that kept it", () => {
+    const first = { n: 1, text: "All checks **pa" }
+    const suffix = { n: 2, text: "ssed**." }
+    const whole = { n: 1, text: first.text + suffix.text }
+    const split = {
+      current: { t: "text" as const, ...suffix },
+      texts: [first, suffix],
+      ver: 5,
+    }
+    const joined = { current: null, texts: [whole], ver: 6 }
+    const lines = [
+      line(2, 3, [suffix.n, suffix.text]),
+      line(3, 3, [suffix.n, suffix.text], split.ver),
+    ]
+    const before = row(1, "reply", { data: { state: "running", ...split } })
+    const after = row(1, "reply", { data: { state: "running", ...joined } })
+    expect(turnTexts(before, joined, lines)).toEqual([whole])
+    expect(turnTexts(after, split, lines)).toEqual([whole])
+    expect(turnTexts(after, undefined, lines)).toEqual([whole])
+
+    const done = row(1, "reply", {
+      body: whole.text,
+      data: { state: "done", last_text_n: 1, texts: [whole] },
+    })
+    expect(turnTexts(done, split, lines)).toEqual([whole])
+  })
+
+  it("does not restore a missing middle run or overwrite a reused step", () => {
+    const first = { n: 1, text: "One two" }
+    const last = { n: 4, text: "Done." }
+    const lines = [line(2, 3, [2, "two"])]
+    const settled = (texts: (typeof first)[]) =>
+      row(1, "reply", {
+        body: last.text,
+        data: { state: "done", last_text_n: last.n, texts },
+      })
+    const reused = { n: 2, text: "X" }
+    expect(turnTexts(settled([first, last]), undefined, lines)).toEqual([
+      first,
+      last,
+    ])
+    expect(turnTexts(settled([first, reused, last]), undefined, lines)).toEqual(
+      [first, reused, last]
+    )
+  })
+
+  it("only fills from a line ahead of the snapshot, even after a disconnect", () => {
+    for (const state of ["running", "interrupted"]) {
+      const r = row(1, "reply", {
+        data: { state, ver: 6, texts: [{ n: 1, text: "One two" }] },
+      })
+      const old = line(2, 3, [2, "two"], 5)
+      const ahead = line(3, 5, [4, "New"], 7)
+      expect(runs(turnTexts(r, undefined, [old, ahead]))).toEqual([
+        "1:One two",
+        "4:New",
+      ])
+    }
   })
 
   it("fills a run from the line written after it, the longer copy kept", () => {
@@ -125,6 +184,16 @@ describe("turnTexts", () => {
       "2:Early",
       "4:Last so far",
       "6:Writ",
+    ])
+    const live = {
+      current: { t: "text" as const, n: 6, text: "Writing" },
+      texts: [],
+      ver: 0,
+    }
+    expect(runs(turnTexts(r, live, lines))).toEqual([
+      "2:Early",
+      "4:Last so far",
+      "6:Writing",
     ])
     // Settled from such a checkpoint (no runs kept): the same runs.
     const settled = row(1, "reply", {

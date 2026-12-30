@@ -4906,6 +4906,26 @@ async fn the_owners_own_stop_is_still_a_stop() {
     assert!(svc::pending_events(&engine.db.conn, engine.bot().await).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_queued_message_does_not_split_the_reply_in_flight() {
+    let (engine, _tmp) = configured().await;
+    let seg = open_segment(&engine).await;
+    let (mut rx, state) = live_connection(&engine, seg, "c").await;
+    engine.send_owner_message("Check it.".into(), Vec::new(), None).await.unwrap();
+    engine.pump().await;
+    let (_, token) = take_prompt(&mut rx);
+    start_prompt(&state, Some(&token)).await;
+    emit(&engine, &state, "c", text("All checks **pa"), true).await;
+    let next = engine.send_owner_message("How long?".into(), Vec::new(), None).await.unwrap();
+    emit(&engine, &state, "c", text("ssed**."), true).await;
+    emit(&engine, &state, "c", turn_complete("end_turn"), true).await;
+
+    let reply = rows_of(&engine, engine.bot().await, TimelineKind::Reply).await.remove(0);
+    assert_eq!(data_of(&reply)["texts"], json!([{ "n": 1, "text": "All checks **passed**." }]));
+    assert_eq!(next.status, Some(OwnerStatus::Queued));
+    assert!(next.turn_at.is_none());
+}
+
 /// A turn carrying the owner's earlier message takes the new one in while
 /// it runs, when the agent folds steered input into the turn in flight.
 #[tokio::test]
@@ -4932,18 +4952,18 @@ async fn a_message_folds_into_a_turn_carrying_an_earlier_one_when_the_agent_take
         .manager
         .insert_test_connection_live("c", AgentType::ClaudeCode, None, EventEmitter::Noop)
         .await;
-    {
-        let state = engine.manager.get_state("c").await.unwrap();
-        let mut s = state.write().await;
-        s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
-        s.turn_in_flight = true;
-    }
-    engine.begin_turn_for_test("c", seg, batch, BatchKind::Delivery, false, false).await;
+    let state = engine.manager.get_state("c").await.unwrap();
+    state.write().await.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
+    let reply = engine.begin_delivery_for_test("c", seg, batch, "tok", 0).await;
+    start_prompt(&state, Some("tok")).await;
+    emit(&engine, &state, "c", text("Before."), true).await;
     engine.set_turn_owner_rows_for_test(vec![first.id]).await;
-    // The connection loop's part: take the steer.
+    // The agent can answer before the receipt reaches the sender.
+    let stream = state.clone();
     let taken = tokio::spawn(async move {
         match rx.recv().await {
             Some(ConnectionCommand::Steer { blocks, reply, .. }) => {
+                stream.write().await.apply_event(&text("After."));
                 let _ = reply.send(Ok(SteerOutcome::Injected));
                 (blocks, rx)
             }
@@ -4955,6 +4975,7 @@ async fn a_message_folds_into_a_turn_carrying_an_earlier_one_when_the_agent_take
         .await
         .unwrap();
     let (blocks, _rx) = taken.await.unwrap();
+    assert_eq!(second.turn_at.map(|at| (at.reply, at.n)), Some((reply, 1)));
     let text = blocks
         .iter()
         .find_map(|b| match b {
@@ -4979,7 +5000,8 @@ async fn a_message_folds_into_a_turn_carrying_an_earlier_one_when_the_agent_take
     assert!(second.read_at.is_some());
     assert!(!engine.preempting_for_test().await, "nothing was stopped");
     // When that turn ends, both messages are answered.
-    engine.feed_for_test("c", 1, turn_complete("end_turn")).await;
+    emit(&engine, &state, "c", turn_complete("end_turn"), true).await;
+    assert_eq!(reply_of(&engine, batch).await.body, "After.");
     let r2 = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
     assert_eq!(r2.status, Some(OwnerStatus::Answered));
 }
@@ -4989,38 +5011,13 @@ async fn a_message_folds_into_a_turn_carrying_an_earlier_one_when_the_agent_take
 /// the same, and only one it refuses waits for the turn to end.
 #[tokio::test]
 async fn a_message_folds_into_an_antigravity_turn_unless_it_is_refused() {
-    use crate::acp::feedback::{MidTurnAdapter, NativeSteering};
     for refused in [false, true] {
         let (engine, _tmp) = configured().await;
-        let seg = open_segment(&engine).await;
-        let batch = svc::create_batch(&engine.db.conn, engine.bot().await, seg, BatchKind::Delivery, None)
-            .await
-            .unwrap()
-            .id;
-        let first = engine.send_owner_message("first".into(), Vec::new(), None).await.unwrap();
-        svc::move_owner_rows(
-            &engine.db.conn,
-            &[first.id],
-            &[OwnerStatus::Queued],
-            OwnerStatus::Delivered,
-            Some(batch),
-            Some(seg),
-            svc::ReadMark::Read,
-        )
-        .await
-        .unwrap();
-        let mut rx = engine
-            .manager
-            .insert_test_connection_live("c", AgentType::Antigravity, None, EventEmitter::Noop)
-            .await;
+        let mut rx = an_antigravity_turn(&engine).await;
         let state = engine.manager.get_state("c").await.unwrap();
-        {
-            let mut s = state.write().await;
-            s.native_steering = Some(NativeSteering::MidTurnPrompt(MidTurnAdapter::AntigravityCli));
-            s.turn_in_flight = true;
-        }
-        engine.begin_turn_for_test("c", seg, batch, BatchKind::Delivery, false, false).await;
-        engine.set_turn_owner_rows_for_test(vec![first.id]).await;
+        start_prompt(&state, Some("tok")).await;
+        emit(&engine, &state, "c", text("All checks **pa"), true).await;
+        let stream = state.clone();
         // The connection loop's part: on the wire at once, a refusal after it.
         let agent = tokio::spawn(async move {
             let Some(ConnectionCommand::Steer { reply, recorded, .. }) = rx.recv().await else {
@@ -5029,7 +5026,8 @@ async fn a_message_folds_into_an_antigravity_turn_unless_it_is_refused() {
             let _ = reply.send(Ok(SteerOutcome::Submitted));
             let id = recorded.await.unwrap();
             if refused {
-                state.write().await.apply_event(&AcpEvent::FeedbackFailed {
+                stream.write().await.apply_event(&text("ssed**."));
+                stream.write().await.apply_event(&AcpEvent::FeedbackFailed {
                     id,
                     message: "the running prompt is being cancelled".into(),
                 });
@@ -5045,11 +5043,13 @@ async fn a_message_folds_into_an_antigravity_turn_unless_it_is_refused() {
         if refused {
             assert_eq!(second.status, Some(OwnerStatus::Queued), "goes after the turn");
             assert!(!merged);
+            let reply = rows_of(&engine, engine.bot().await, TimelineKind::Reply).await.remove(0);
+            assert_eq!(data_of(&reply)["texts"], json!([{ "n": 1, "text": "All checks **passed**." }]));
         } else {
             assert_eq!(second.status, Some(OwnerStatus::Delivered), "the turn's now");
             assert!(merged);
         }
-        engine.feed_for_test("c", 1, turn_complete("end_turn")).await;
+        emit(&engine, &state, "c", turn_complete("end_turn"), true).await;
         let r2 = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
         let ended = if refused { OwnerStatus::Queued } else { OwnerStatus::Answered };
         assert_eq!(r2.status, Some(ended));
@@ -5088,7 +5088,7 @@ async fn an_antigravity_turn(
         s.native_steering = Some(NativeSteering::MidTurnPrompt(MidTurnAdapter::AntigravityCli));
         s.turn_in_flight = true;
     }
-    engine.begin_turn_for_test("c", seg, batch, BatchKind::Delivery, false, false).await;
+    engine.begin_delivery_for_test("c", seg, batch, "tok", 0).await;
     engine.set_turn_owner_rows_for_test(vec![first.id]).await;
     rx
 }
@@ -5128,6 +5128,9 @@ fn takes_steers(
 async fn a_message_not_let_in_at_first_goes_into_the_turn_in_order() {
     let (engine, _tmp) = configured().await;
     let rx = an_antigravity_turn(&engine).await;
+    let state = engine.manager.get_state("c").await.unwrap();
+    start_prompt(&state, Some("tok")).await;
+    emit(&engine, &state, "c", text("All checks **pa"), true).await;
     let status = |id: i32| {
         let engine = engine.clone();
         async move { svc::get_row(&engine.db.conn, id).await.unwrap().unwrap().status }
@@ -5135,6 +5138,10 @@ async fn a_message_not_let_in_at_first_goes_into_the_turn_in_order() {
     let agent = takes_steers(rx, vec![false, true, true, false, true]);
     let a = engine.send_owner_message("aaa".into(), Vec::new(), None).await.unwrap();
     assert_eq!(a.status, Some(OwnerStatus::Queued));
+    emit(&engine, &state, "c", text("ssed**."), true).await;
+    let snap = state.read().await.reply_turns.snapshot("tok").unwrap();
+    assert_eq!(snap.step_count, 1);
+    assert_eq!(snap.last_text.unwrap().text, "All checks **passed**.");
     let b = engine.send_owner_message("bbb".into(), Vec::new(), None).await.unwrap();
     assert_eq!((status(a.id).await, b.status), (Some(OwnerStatus::Delivered), Some(OwnerStatus::Delivered)));
     let c = engine.send_owner_message("ccc".into(), Vec::new(), None).await.unwrap();
@@ -5148,30 +5155,121 @@ async fn a_message_not_let_in_at_first_goes_into_the_turn_in_order() {
     assert_eq!(said, ["aaa", "aaa", "bbb", "ccc", "ccc"]);
 }
 
+#[tokio::test]
+async fn an_antigravity_reply_can_continue_right_after_the_message_it_took() {
+    let (engine, _tmp) = configured().await;
+    let rx = an_antigravity_turn(&engine).await;
+    let state = engine.manager.get_state("c").await.unwrap();
+    start_prompt(&state, Some("tok")).await;
+    emit(&engine, &state, "c", text("Before."), true).await;
+    let agent = takes_steers(rx, vec![true]);
+    let second = engine.send_owner_message("second".into(), Vec::new(), None).await.unwrap();
+    let (_said, _rx) = agent.await.unwrap();
+    emit(&engine, &state, "c", text("After."), true).await;
+    emit(&engine, &state, "c", turn_complete("end_turn"), true).await;
+
+    let reply = reply_of(&engine, second.batch_id.unwrap()).await;
+    assert_eq!(data_of(&reply)["texts"], json!([{ "n": 1, "text": "Before." }, { "n": 2, "text": "After." }]));
+    assert_eq!(reply.body, "After.");
+    let row = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
+    assert_eq!((row.turn_reply_id, row.turn_step), (Some(reply.id), Some(1)));
+    assert_eq!(row.status, Some(OwnerStatus::Answered));
+}
+
 /// A refusal later than the wait for one: the message is not answered with
 /// the turn, but goes after it.
 #[tokio::test]
 async fn a_message_refused_late_is_not_lost() {
+    late_refusal(false).await;
+}
+
+#[tokio::test]
+async fn settling_uses_the_run_a_steer_tick_already_put_back_together() {
+    late_refusal(true).await;
+}
+
+async fn late_refusal(tick_first: bool) {
     use crate::acp::feedback::FeedbackStatus;
     let (engine, _tmp) = configured().await;
     let rx = an_antigravity_turn(&engine).await;
+    let state = engine.manager.get_state("c").await.unwrap();
+    start_prompt(&state, Some("tok")).await;
+    emit(&engine, &state, "c", text("All checks **pa"), true).await;
     let agent = takes_steers(rx, vec![true]);
     let second = engine.send_owner_message("second".into(), Vec::new(), None).await.unwrap();
     assert_eq!(second.status, Some(OwnerStatus::Delivered));
+    assert_eq!(second.turn_at.map(|at| at.n), Some(1));
+    emit(&engine, &state, "c", text("ssed**."), true).await;
     let (_said, _rx) = tokio::time::timeout(std::time::Duration::from_secs(10), agent)
         .await
         .expect("the message was sent")
         .unwrap();
     {
-        let state = engine.manager.get_state("c").await.unwrap();
         let mut s = state.write().await;
         assert_eq!(s.feedback.len(), 1);
         s.feedback[0].status = FeedbackStatus::Failed;
     }
-    engine.feed_for_test("c", 1, turn_complete("end_turn")).await;
+    let end = turn_complete("end_turn");
+    let seq = emit(&engine, &state, "c", end.clone(), false).await;
+    let settling = engine.feed_for_test("c", seq, end);
+    tokio::pin!(settling);
+    if tick_first {
+        // The completion has read the split reply and waits for the delivery
+        // lock. Let the tick consume the refusal before settlement resumes.
+        let held = engine.hold_pump_for_test().await;
+        assert!(futures::poll!(&mut settling).is_pending());
+        engine.steer_tick().await;
+        let snap = state.read().await.reply_turns.snapshot("tok").unwrap();
+        assert_eq!(snap.last_text.unwrap().text, "All checks **passed**.");
+        // The connection can go away while the completion is still waiting.
+        engine.manager.disconnect("c").await.unwrap();
+        drop(held);
+    }
+    settling.await;
+    let reply = reply_of(&engine, second.batch_id.unwrap()).await;
+    assert_eq!(reply.body, "All checks **passed**.");
+    assert_eq!(data_of(&reply)["texts"], json!([{ "n": 1, "text": "All checks **passed**." }]));
     let r = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
     assert_eq!(r.status, Some(OwnerStatus::Queued));
     assert!(data_of(&r).get("merged").is_none());
+    assert_eq!((r.turn_reply_id, r.turn_step), (None, None));
+}
+
+#[tokio::test]
+async fn settling_waits_for_a_possible_refusal_from_antigravity() {
+    let (engine, _tmp) = configured().await;
+    let mut rx = an_antigravity_turn(&engine).await;
+    let state = engine.manager.get_state("c").await.unwrap();
+    start_prompt(&state, Some("tok")).await;
+    emit(&engine, &state, "c", text("All checks **pa"), true).await;
+    let sending = engine.send_owner_message("second".into(), Vec::new(), None);
+    tokio::pin!(sending);
+    let (reply, recorded) = tokio::select! {
+        Some(ConnectionCommand::Steer { reply, recorded, .. }) = rx.recv() => (reply, recorded),
+        _ = &mut sending => panic!("expected a steer"),
+    };
+    let _ = reply.send(Ok(SteerOutcome::Submitted));
+    let id = tokio::select! {
+        id = recorded => id.unwrap(),
+        _ = &mut sending => panic!("expected the refusal window"),
+    };
+    assert!(futures::poll!(&mut sending).is_pending());
+
+    emit(&engine, &state, "c", text("ssed**."), true).await;
+    let settling = emit(&engine, &state, "c", turn_complete("end_turn"), true);
+    tokio::pin!(settling);
+    assert!(futures::poll!(&mut settling).is_pending());
+    assert!(engine.turn_in_flight_for_test().await);
+    state.write().await.apply_event(&AcpEvent::FeedbackFailed {
+        id,
+        message: "the running prompt is being cancelled".into(),
+    });
+    let second = sending.await.unwrap();
+    settling.await;
+    let r = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
+    assert_eq!(r.status, Some(OwnerStatus::Queued));
+    let row = rows_of(&engine, engine.bot().await, TimelineKind::Reply).await.remove(0);
+    assert_eq!(row.body, "All checks **passed**.");
 }
 
 /// A message the agent keeps refusing (an attachment it cannot read) stops
@@ -5365,7 +5463,9 @@ async fn a_folded_message_with_attachments_leads_with_its_text() {
 #[tokio::test]
 async fn a_message_claimed_by_a_turn_that_ends_during_the_hand_over_is_settled_once() {
     // (taken by the agent, how the turn ended)
-    for (taken, stop) in [(true, "end_turn"), (false, "end_turn"), (false, "rejected")] {
+    for (taken, stop) in [
+        (true, "end_turn"), (false, "end_turn"), (true, "rejected"), (false, "rejected"),
+    ] {
         let (engine, _tmp) = configured().await;
         let seg = open_segment(&engine).await;
         let batch = svc::create_batch(&engine.db.conn, engine.bot().await, seg, BatchKind::Delivery, None)
@@ -5388,45 +5488,47 @@ async fn a_message_claimed_by_a_turn_that_ends_during_the_hand_over_is_settled_o
             .manager
             .insert_test_connection_live("c", AgentType::ClaudeCode, None, EventEmitter::Noop)
             .await;
+        let state = engine.manager.get_state("c").await.unwrap();
         {
-            let state = engine.manager.get_state("c").await.unwrap();
             let mut s = state.write().await;
             s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
             s.turn_in_flight = true;
         }
-        engine.begin_turn_for_test("c", seg, batch, BatchKind::Delivery, false, false).await;
+        engine.begin_delivery_for_test("c", seg, batch, "tok", 0).await;
         engine.set_turn_owner_rows_for_test(vec![first.id]).await;
-        let e = engine.clone();
-        let handler = tokio::spawn(async move {
-            match rx.recv().await {
-                Some(ConnectionCommand::Steer { reply, .. }) => {
-                    // The turn ends before the steer is answered.
-                    e.feed_for_test("c", 1, turn_complete(stop)).await;
-                    let _ = reply.send(if taken {
-                        Ok(SteerOutcome::Injected)
-                    } else {
-                        Err(crate::acp::error::AcpError::NoActiveTurn)
-                    });
-                }
-                _ => panic!("expected a steer"),
-            }
+        start_prompt(&state, Some("tok")).await;
+        emit(&engine, &state, "c", text("All checks **pa"), true).await;
+        let sending = engine.send_owner_message("second".into(), Vec::new(), None);
+        tokio::pin!(sending);
+        let reply = tokio::select! {
+            Some(ConnectionCommand::Steer { reply, .. }) = rx.recv() => reply,
+            _ = &mut sending => panic!("expected a steer"),
+        };
+        // The completion arrives while the send still has no receipt.
+        emit(&engine, &state, "c", text("ssed**."), true).await;
+        let settling = emit(&engine, &state, "c", turn_complete(stop), true);
+        tokio::pin!(settling);
+        assert!(futures::poll!(&mut settling).is_pending());
+        assert!(engine.turn_in_flight_for_test().await);
+        let _ = reply.send(if taken {
+            Ok(SteerOutcome::Injected)
+        } else {
+            Err(crate::acp::error::AcpError::NoActiveTurn)
         });
-        let second = engine.send_owner_message("second".into(), Vec::new(), None).await.unwrap();
-        handler.await.unwrap();
+        let second = sending.await.unwrap();
+        settling.await;
         assert!(!engine.turn_in_flight_for_test().await);
         let r2 = svc::get_row(&engine.db.conn, second.id).await.unwrap().unwrap();
         let queued = svc::queued_owner_rows(&engine.db.conn, engine.bot().await).await.unwrap();
-        if taken {
+        if taken && stop == "end_turn" {
             assert_eq!(r2.status, Some(OwnerStatus::Answered), "settled with the turn");
             assert_eq!(data_of(&r2)["merged"], true);
             assert!(queued.is_empty(), "not sent a second time");
-        } else if stop == "rejected" {
-            // The turn was interrupted meanwhile: the claim went down with
-            // the turn's own message, and is sent again from the page like
-            // it — not queued here as well, or the owner's own resend would
-            // make two.
+        } else if taken {
+            // Only a message the turn took goes down with it. The owner
+            // can send it again from the page, exactly once.
             assert_eq!(r2.status, Some(OwnerStatus::Interrupted));
-            assert_eq!(data_of(&r2).get("merged"), None);
+            assert_eq!(data_of(&r2)["merged"], true);
             assert!(queued.is_empty());
             let r1 = svc::get_row(&engine.db.conn, first.id).await.unwrap().unwrap();
             assert_eq!(r1.status, Some(OwnerStatus::Interrupted), "the turn's own message too");
@@ -5440,6 +5542,7 @@ async fn a_message_claimed_by_a_turn_that_ends_during_the_hand_over_is_settled_o
         } else {
             // The turn finished meanwhile: nothing of this message reached
             // the agent, so it simply goes next.
+            assert_eq!(reply_of(&engine, batch).await.body, "All checks **passed**.");
             assert_eq!(r2.status, Some(OwnerStatus::Queued), "waits for the next delivery");
             assert!(r2.read_at.is_none());
             assert_eq!(queued.len(), 1);
@@ -5579,6 +5682,7 @@ async fn a_message_sent_in_a_turn_keeps_the_text_the_turn_wrote_before_it() {
     assert_eq!(out.len(), 1);
     let turn = data_of(&out[0])["turn"].clone();
     assert_eq!(turn["n"], 2, "{turn}");
+    assert!(turn["ver"].is_u64(), "{turn}");
     assert_eq!(turn["said"]["n"], 1, "{turn}");
     assert_eq!(
         turn["said"]["text"], "I'll hand the login fix to Dev.",
@@ -25342,7 +25446,7 @@ async fn an_assistant_is_deleted_with_no_primary_to_hand_to() {
 // ── C1: the owner's acts on a matter, taken back; a question's answer ───────
 
 use super::reminders::OpSource;
-use crate::db::service::personal_agent_matter_service as matter_svc;
+use crate::db::service::personal_agent_matter_service::{self as matter_svc, Steer};
 
 async fn matter_of(engine: &PersonalAgentEngine, id: i32) -> crate::db::entities::personal_agent_item::Model {
     svc::get_item(&engine.db.conn, id).await.unwrap().unwrap()
@@ -26060,7 +26164,7 @@ async fn a_folded_answer_settles_as_its_turn_did_and_an_unconfirmed_one_never_cl
     .unwrap();
     assert_eq!(matter_of(&engine, q).await.answer_state.as_deref(), Some("linked"), "not known to have been read");
     // The fold worked: closed as its turn did.
-    matter_svc::settle_steer(&engine.db.conn, row.id, batch, true).await.unwrap();
+    matter_svc::settle_steer(&engine.db.conn, row.id, batch, Steer::Folded(None)).await.unwrap();
     let m = matter_of(&engine, q).await;
     assert_eq!((m.status, m.closed_how.as_deref()), (ItemStatus::Done, Some("answered")));
     let r = svc::get_row(&engine.db.conn, row.id).await.unwrap().unwrap();
@@ -26072,7 +26176,7 @@ async fn a_folded_answer_settles_as_its_turn_did_and_an_unconfirmed_one_never_cl
     let batch2 = svc::create_batch(&engine.db.conn, bot, seg, BatchKind::Delivery, None).await.unwrap().id;
     let row2 = engine.send_from_page("Monday.".into(), Vec::new(), None, Some(q2)).await.unwrap();
     matter_svc::claim_owner_row_for_steering(&engine.db.conn, row2.id, batch2, seg).await.unwrap();
-    matter_svc::settle_steer(&engine.db.conn, row2.id, batch2, false).await.unwrap();
+    matter_svc::settle_steer(&engine.db.conn, row2.id, batch2, Steer::Refused).await.unwrap();
     let r2 = svc::get_row(&engine.db.conn, row2.id).await.unwrap().unwrap();
     assert_eq!(r2.status, Some(OwnerStatus::Queued));
     assert_eq!(matter_of(&engine, q2).await.answer_state.as_deref(), Some("linked"));
@@ -26238,6 +26342,37 @@ async fn a_message_not_claimed_for_the_turn_in_flight_is_not_folded_into_it() {
 /// A row another batch claimed or folded in is left alone by an older
 /// batch's settling and by its late hand-over outcome.
 #[tokio::test]
+async fn a_requeued_message_leaves_its_place_and_claim_with_the_old_turn() {
+    use crate::models::personal_agent::TurnAt;
+    let (engine, _tmp) = configured().await;
+    let db = &engine.db.conn;
+    let bot = engine.bot().await;
+    let seg = open_segment(&engine).await;
+    let batch = svc::create_batch(db, bot, seg, BatchKind::Delivery, None).await.unwrap().id;
+    let row = engine.send_owner_message("second".into(), Vec::new(), None).await.unwrap();
+    for (fold, crash) in [(false, false), (true, false), (true, true)] {
+        assert!(matter_svc::claim_owner_row_for_steering(db, row.id, batch, seg).await.unwrap());
+        if fold {
+            let at = TurnAt { reply: row.id, n: 1 };
+            matter_svc::settle_steer(db, row.id, batch, Steer::Folded(Some(at))).await.unwrap();
+        }
+        if crash {
+            svc::finish_batch(db, batch, BatchStatus::Failed, None, None, None).await.unwrap();
+            matter_svc::settle_stranded_owner_rows(db, bot).await.unwrap();
+        } else {
+            svc::move_owner_rows(db, &[row.id], &[OwnerStatus::Delivered], OwnerStatus::Queued, None, None, svc::ReadMark::Unread)
+                .await
+                .unwrap();
+        }
+        let r = svc::get_row(db, row.id).await.unwrap().unwrap();
+        assert_eq!(r.status, Some(OwnerStatus::Queued));
+        assert_eq!((r.turn_reply_id, r.turn_step), (None, None));
+        assert!(data_of(&r).get("merged").is_none());
+        assert!(data_of(&r).get(matter_svc::STEER_CLAIM).is_none());
+    }
+}
+
+#[tokio::test]
 async fn an_older_batch_neither_moves_nor_settles_a_row_another_batch_has() {
     let (engine, _tmp) = configured().await;
     let bot = engine.bot().await;
@@ -26245,6 +26380,17 @@ async fn an_older_batch_neither_moves_nor_settles_a_row_another_batch_has() {
     let seg = open_segment(&engine).await;
     let old = svc::create_batch(&engine.db.conn, bot, seg, BatchKind::Delivery, None).await.unwrap().id;
     let new = svc::create_batch(&engine.db.conn, bot, seg, BatchKind::Delivery, None).await.unwrap().id;
+    // Even with the old claim still on it, a row now carried by the new
+    // batch cannot be folded into the old one.
+    let db = &engine.db.conn;
+    let stale = engine.send_owner_message("first".into(), Vec::new(), None).await.unwrap();
+    assert!(matter_svc::claim_owner_row_for_steering(db, stale.id, old, seg).await.unwrap());
+    svc::move_owner_rows(db, &[stale.id], &[OwnerStatus::Delivered], OwnerStatus::Delivered, Some(new), None, svc::ReadMark::Keep)
+        .await
+        .unwrap();
+    let late = matter_svc::settle_steer(db, stale.id, old, Steer::Folded(None)).await.unwrap();
+    assert!(late.rows.is_empty() && late.items.is_empty());
+
     let row = engine.send_from_page("Friday.".into(), Vec::new(), None, Some(q)).await.unwrap();
     assert!(matter_svc::claim_owner_row_for_steering(&engine.db.conn, row.id, new, seg).await.unwrap());
     for (to, how) in [(OwnerStatus::Interrupted, matter_svc::AnswerMove::Revert), (OwnerStatus::Answered, matter_svc::AnswerMove::Close)] {
@@ -26253,12 +26399,12 @@ async fn an_older_batch_neither_moves_nor_settles_a_row_another_batch_has() {
             .unwrap();
         assert!(moved.rows.is_empty() && moved.items.is_empty());
     }
-    let late = matter_svc::settle_steer(&engine.db.conn, row.id, old, false).await.unwrap();
+    let late = matter_svc::settle_steer(&engine.db.conn, row.id, old, Steer::Refused).await.unwrap();
     assert!(late.rows.is_empty() && late.items.is_empty());
     let r = svc::get_row(&engine.db.conn, row.id).await.unwrap().unwrap();
     assert_eq!((r.status, data_of(&r)[matter_svc::STEER_CLAIM].as_i64()), (Some(OwnerStatus::Delivered), Some(new as i64)));
     // Folded into the new batch: still not the old one's.
-    matter_svc::settle_steer(&engine.db.conn, row.id, new, true).await.unwrap();
+    matter_svc::settle_steer(&engine.db.conn, row.id, new, Steer::Folded(None)).await.unwrap();
     let moved = matter_svc::move_owner_rows_settling(&engine.db.conn, &[row.id], &[OwnerStatus::Delivered], OwnerStatus::Interrupted, None, None, svc::ReadMark::Keep, matter_svc::AnswerMove::Revert, Some(old))
         .await
         .unwrap();

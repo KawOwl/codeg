@@ -3,21 +3,16 @@
  * turn said stays, in the order it said it — a reply's body is only its
  * last run, its conclusion.
  *
- * Where the runs come from, whichever way the reply reached the page:
- * - settled: the row's `texts`; the conclusion is its body;
- * - running: the newer of the row's checkpoint and the last push, by their
- *   version (`ver`) — a slow read never takes text back — over the older;
- * - either way, the run each line the turn wrote kept (`turn.said`, written
- *   with the line) fills one a copy does not have yet: a line is never shown
- *   before the text written before it, nor a run lost that a reply settled
- *   from an older checkpoint never had;
- * - a row from before runs were kept: its lines' runs, then its body.
+ * A push and a checkpoint each carry the whole list. A newer one can
+ * have fewer runs after a refusal or retry. A line the turn wrote can
+ * still be ahead of the last checkpoint, especially on a lost connection.
+ * Older replies that kept no list rely on their lines and the reply body.
  *
  * Pure, so every case is a unit test.
  */
 
 import type { LiveTurn } from "@/contexts/personal-agent-context"
-import type { ReplyStep, ReplyText, TimelineRow } from "@/lib/types"
+import type { ReplyText, TimelineRow } from "@/lib/types"
 
 export type { LiveTurn }
 
@@ -30,6 +25,7 @@ export const BODY_LAST = Number.MAX_SAFE_INTEGER
  *  written outside a turn, or before lines recorded it. */
 export interface TurnMark {
   n: number
+  ver: number | null
   said: { n: number; text: string } | null
 }
 
@@ -39,7 +35,8 @@ export function turnMarkOf(row: TimelineRow): TurnMark | null {
   const t = turn as Record<string, unknown>
   if (typeof t.n !== "number" || !Number.isFinite(t.n)) return null
   const said = runOf(t.said)
-  return { n: t.n, said: said && said.text.trim() !== "" ? said : null }
+  const ver = typeof t.ver === "number" && Number.isFinite(t.ver) ? t.ver : null
+  return { n: t.n, ver, said: said && said.text.trim() !== "" ? said : null }
 }
 
 function runOf(raw: unknown): ReplyText | null {
@@ -95,54 +92,50 @@ export function turnTexts(
 ): ReplyText[] {
   const data = row.data
   const byN = new Map<number, string>()
-  const put = (list: readonly ReplyText[]) => {
-    for (const t of list) byN.set(t.n, t.text)
+  const state = stateOf(row)
+  const running = state === "running"
+  const ver =
+    typeof data?.ver === "number" && Number.isFinite(data.ver) ? data.ver : -1
+  const push = running && live && live.ver > ver ? live : null
+  const version = push?.ver ?? ver
+  const texts =
+    push && (push.ver > 0 || push.texts.length > 0)
+      ? push.texts
+      : textsOf(data?.texts)
+  for (const t of texts ?? []) byN.set(t.n, t.text)
+
+  // A line can only add to a complete snapshot if it saw a later version.
+  // Older lines have no version. Keep their fallback for replies without
+  // runs, incomplete early checkpoints and turns interrupted offline.
+  for (const line of lines) {
+    const mark = turnMarkOf(line)
+    if (!mark?.said) continue
+    const { n, text } = mark.said
+    if (texts) {
+      if (!running && state !== "interrupted") continue
+      if (mark.ver != null) {
+        if (mark.ver <= version) continue
+      } else {
+        const beforeFirst = running && !live && n < (texts[0]?.n ?? 0)
+        const offline = state === "interrupted" && ver < 0
+        if (!beforeFirst && !offline) continue
+      }
+    }
+    const held = byN.get(n)
+    if (held == null || chars(text) > chars(held)) byN.set(n, text)
   }
-  /** A copy of one run only grows: the longer of two is the later. */
-  const fill = (run: ReplyText | null) => {
-    if (!run || run.text.trim() === "") return
-    const held = byN.get(run.n)
-    if (held == null || chars(run.text) > chars(held)) byN.set(run.n, run.text)
-  }
-  /** What only says the step it is on fills a run no copy has yet. */
-  const fillMissing = (run: ReplyText | null) => {
-    if (run && run.text.trim() !== "" && !byN.has(run.n)) {
-      byN.set(run.n, run.text)
+
+  if (running && !texts) {
+    // A checkpoint from before runs were kept has only its last text and step.
+    const current = stepText(push?.current ?? data?.current)
+    for (const run of [runOf(data?.last_text), current]) {
+      if (run?.text.trim() && !byN.has(run.n)) byN.set(run.n, run.text)
     }
-  }
-  const own = textsOf(data?.texts)
-  const lastN = data?.last_text_n
-  const conclusion =
-    typeof lastN === "number" && Number.isFinite(lastN) ? lastN : null
-  if (stateOf(row) === "running") {
-    const ver =
-      typeof data?.ver === "number" && Number.isFinite(data.ver) ? data.ver : -1
-    // The older copy first, the newer over it: a run it has is the newer's,
-    // a run only the older has stays.
-    if (live && live.ver > ver) {
-      if (own) put(own)
-      put(live.texts)
-    } else {
-      if (live) put(live.texts)
-      if (own) put(own)
-    }
-    for (const line of lines) fill(turnMarkOf(line)?.said ?? null)
-    // A checkpoint an older codeg wrote keeps its last run, and the step.
-    if (!own) fillMissing(runOf(data?.last_text))
-    const steps = [live?.current, stepText(data?.current)]
-    for (const step of steps) {
-      if (step?.t === "text") fillMissing({ n: step.n, text: step.text })
-    }
-  } else {
-    if (own) put(own)
-    // The runs its lines kept: all of them, for a row from before runs were
-    // kept; a run written after the checkpoint it settled from, for one
-    // settled without its connection.
-    for (const line of lines) fill(turnMarkOf(line)?.said ?? null)
-    // The conclusion is its body, whatever a copy kept of it.
-    if (row.body.trim() !== "" && (conclusion != null || !own)) {
-      byN.set(conclusion ?? BODY_LAST, row.body)
-    }
+  } else if (!running && row.body.trim() !== "") {
+    const last = data?.last_text_n
+    if (typeof last === "number" && Number.isFinite(last))
+      byN.set(last, row.body)
+    else if (!texts) byN.set(BODY_LAST, row.body)
   }
   return [...byN]
     .filter(([, text]) => text.trim() !== "")
@@ -150,11 +143,11 @@ export function turnTexts(
     .map(([n, text]) => ({ n, text }))
 }
 
-function stepText(raw: unknown): ReplyStep | null {
+function stepText(raw: unknown): ReplyText | null {
   if (!raw || typeof raw !== "object") return null
   const o = raw as Record<string, unknown>
   return o.t === "text" && typeof o.n === "number" && typeof o.text === "string"
-    ? { t: "text", n: o.n, text: o.text }
+    ? { n: o.n, text: o.text }
     : null
 }
 

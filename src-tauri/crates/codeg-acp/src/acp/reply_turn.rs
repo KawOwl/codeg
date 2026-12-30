@@ -70,9 +70,8 @@ pub struct ReplySnapshot {
     /// last, growing under its `n`: all the turn said, for the page to show
     /// (the body stays `last_text`).
     pub texts: Vec<ReplyText>,
-    /// The envelope `seq` of the last event this copy reflects: a newer copy
-    /// of the same reply has a greater one, while the step count stands
-    /// still as one run grows.
+    /// Increasing with each event and with a steer taken back between
+    /// events, even when the step count stands still or goes back.
     pub ver: u64,
     /// Steps the turn went through.
     pub step_count: u32,
@@ -173,7 +172,9 @@ struct ReplyTurn {
     last_closed: Option<(u32, String)>,
     /// Every visible run closed so far, in order (markers in).
     closed: Vec<(u32, String)>,
-    /// The `seq` of the last event applied to it.
+    /// Owner rows that may still be refused, and the step each cut after.
+    steers: HashMap<i32, u32>,
+    /// The version the page and checkpoints compare.
     ver: u64,
     tools: HashMap<String, ToolStep>,
     /// Calls of a sub-agent: they belong to the call that launched it.
@@ -202,6 +203,7 @@ impl ReplyTurn {
             run_n: None,
             last_closed: None,
             closed: Vec::new(),
+            steers: HashMap::new(),
             ver: 0,
             tools: HashMap::new(),
             children: HashSet::new(),
@@ -252,6 +254,60 @@ impl ReplyTurn {
         }
     }
 
+    fn cut(&mut self, row: Option<i32>) -> u32 {
+        if let Some(row) = row {
+            if self.run_n.is_some() || self.steers.values().any(|&n| n == self.steps) {
+                self.steers.insert(row, self.steps);
+            }
+            if self.run_n.is_none() {
+                return self.steps;
+            }
+        } else {
+            // A card at the same place keeps the cut even if every steer fails.
+            self.steers.retain(|_, n| *n != self.steps);
+        }
+        self.close_run();
+        self.run_at = Utc::now();
+        if self.slot == Some(Slot::Text) {
+            self.slot = None;
+        }
+        self.steps
+    }
+
+    fn refuse_steer(&mut self, row: i32) {
+        let Some(after) = self.steers.remove(&row) else {
+            return;
+        };
+        if self.steers.values().any(|&n| n == after) {
+            return;
+        }
+        // Reopen the run with its raw text, including whitespace and quote
+        // markers. The next delta may already have opened a step of its own.
+        let next = after + 1;
+        if self.steps == after || self.run_n == Some(next) {
+            if let Some((n, mut raw)) = self.pop_run() {
+                raw.push_str(&self.run);
+                self.run = raw;
+                self.forget_text_step(next);
+                self.run_n = Some(n);
+                self.slot = Some(Slot::Text);
+                self.slot_n = n;
+                self.steps = n;
+                self.ver += 1;
+            }
+            return;
+        }
+        // Both runs have closed. Join only an immediately following text
+        // step. Later rows already refer to their steps by number.
+        if let Some(i) = self.closed.windows(2).position(|runs| runs[1].0 == next) {
+            let (_, suffix) = self.closed.remove(i + 1);
+            self.closed[i].1.push_str(&suffix);
+            self.last_closed = self.closed.last().cloned();
+            self.forget_text_step(next);
+            self.ver += 1;
+        }
+    }
+
     /// Take back `said`: words of the reply that no longer stand, a failed
     /// attempt's that the agent says again. They are the last it said, which
     /// can be several runs: a row written meanwhile ends one
@@ -284,6 +340,7 @@ impl ReplyTurn {
         self.close_run();
         for _ in 0..whole {
             if let Some((n, _)) = self.pop_run() {
+                self.steers.retain(|_, at| *at < n);
                 self.forget_text_step(n);
             }
         }
@@ -303,6 +360,12 @@ impl ReplyTurn {
             self.closed.push((n, rest.clone()));
             self.last_closed = Some((n, rest));
         } else {
+            // A retry erased the open run right after a steer. Nothing
+            // stands between that cut and the next delta anymore.
+            if open == Some(n) && self.steers.values().any(|&after| after + 1 == n) {
+                self.steps -= 1;
+            }
+            self.steers.retain(|_, at| *at < n);
             self.forget_text_step(n);
         }
     }
@@ -465,6 +528,7 @@ impl ReplyTurn {
     fn wait(&mut self, key: String, tool_id: Option<&str>, kind: &str, title: String) {
         // The owner is asked here: what the turn says after the request is
         // a run of its own, not more of the one before it.
+        self.steers.retain(|_, n| *n != self.steps);
         self.close_run();
         let tool_id = tool_id.filter(|id| !id.is_empty());
         let entry = match tool_id {
@@ -801,7 +865,7 @@ impl ReplyTurns {
             self.active = None;
             return;
         };
-        turn.ver = turn.ver.max(seq);
+        turn.ver = seq.max(turn.ver + 1);
         match event {
             AcpEvent::ContentDelta {
                 text,
@@ -939,6 +1003,13 @@ impl ReplyTurns {
             .map(ReplyTurn::snapshot)
     }
 
+    /// A refusal can rejoin a sealed reply while it waits to be settled.
+    pub fn refresh(&self, snap: &mut ReplySnapshot) {
+        if let Some(turn) = self.turns.iter().find(|t| t.token == snap.token && t.ver > snap.ver) {
+            *snap = turn.snapshot();
+        }
+    }
+
     /// The steps turn `token` went through (the last [`MAX_HISTORY`]),
     /// oldest first.
     pub fn steps(&self, token: &str) -> Vec<StepRaw> {
@@ -971,14 +1042,24 @@ impl ReplyTurns {
     /// steps so far — the row's place; `None` for a turn not held.
     pub fn cut(&mut self, token: &str) -> Option<u32> {
         let turn = self.turns.iter_mut().find(|t| t.token == token)?;
-        turn.close_run();
-        turn.run_at = Utc::now();
-        // The run it was on is over: no step is being written until the
-        // next one starts.
-        if turn.slot == Some(Slot::Text) {
-            turn.slot = None;
+        Some(turn.cut(None))
+    }
+
+    /// Cut before sending a steer: the agent can write before it replies.
+    /// Until the turn is released a refusal can give the run back.
+    pub fn cut_for_steer(&mut self, token: &str, row: i32) -> Option<u32> {
+        let turn = self.turns.iter_mut().find(|t| t.token == token && t.completed_seq.is_none())?;
+        Some(turn.cut(Some(row)))
+    }
+
+    /// The revised reply, if taking back these cuts changed what it says.
+    pub fn refuse_steers(&mut self, token: &str, rows: &[i32]) -> Option<ReplySnapshot> {
+        let turn = self.turns.iter_mut().find(|t| t.token == token)?;
+        let before = turn.ver;
+        for &row in rows {
+            turn.refuse_steer(row);
         }
-        Some(turn.steps)
+        (turn.ver != before).then(|| turn.snapshot())
     }
 
     /// The engine settled the turn: forget it.
@@ -1702,6 +1783,62 @@ mod tests {
         assert_eq!(turns.cut("tok"), Some(3));
         assert_eq!(turns.snapshot("tok").unwrap().step_count, 3);
         assert_eq!(turns.cut("other"), None);
+    }
+
+    #[test]
+    fn a_refused_steer_gives_back_only_its_own_cut() {
+        let mut turns = ReplyTurns::default();
+        turns.open("tok".into());
+        turns.apply(&text("One "), 1, true);
+        turns.cut_for_steer("tok", 1);
+        turns.cut_for_steer("tok", 2);
+        turns.apply(&text("two"), 2, true);
+        turns.refuse_steers("tok", &[1]);
+        assert_eq!(runs(&turns.snapshot("tok").unwrap()), [(1, "One"), (2, "two")]);
+        let restored = turns.refuse_steers("tok", &[2]).unwrap();
+        assert!(restored.ver > 2);
+        assert_eq!(turns.steps("tok").len(), 1);
+        turns.cut_for_steer("tok", 3);
+        turns.cut("tok");
+        turns.apply(&text("three"), 3, true);
+        assert!(turns.snapshot("tok").unwrap().ver > restored.ver);
+        turns.refuse_steers("tok", &[3]);
+        turns.cut_for_steer("tok", 4);
+        turns.apply(&think("thinking"), 4, true);
+        turns.apply(&text("four"), 5, true);
+        turns.refuse_steers("tok", &[4]);
+        assert_eq!(runs(&turns.snapshot("tok").unwrap()), [(1, "One two"), (2, "three"), (4, "four")]);
+    }
+
+    #[test]
+    fn a_refused_steer_can_join_two_closed_runs_without_renumbering_a_later_step() {
+        let mut turns = ReplyTurns::default();
+        turns.open("tok".into());
+        turns.apply(&text("One "), 1, true);
+        turns.cut_for_steer("tok", 1);
+        turns.apply(&text("two"), 2, true);
+        turns.apply(&think("thinking"), 3, true);
+        turns.refuse_steers("tok", &[1]);
+        let snap = turns.snapshot("tok").unwrap();
+        assert_eq!(runs(&snap), [(1, "One two")]);
+        assert_eq!(last(&snap), Some((1, "One two")));
+        assert_eq!(snap.step_count, 3);
+    }
+
+    #[test]
+    fn a_refused_steer_reopens_the_run_after_a_retry_took_the_next_text_back() {
+        let mut turns = ReplyTurns::default();
+        turns.open("tok".into());
+        turns.apply(&text("All checks **pa"), 1, true);
+        turns.cut_for_steer("tok", 1);
+        turns.apply(&text("failed"), 2, true);
+        turns.apply(&taken_back("failed"), 3, true);
+        turns.refuse_steers("tok", &[1]);
+        turns.apply(&text("ssed**."), 4, true);
+        let snap = turns.snapshot("tok").unwrap();
+        assert_eq!(runs(&snap), [(1, "All checks **passed**.")]);
+        assert_eq!(current_text(&snap), Some((1, "All checks **passed**.")));
+        assert_eq!(turns.steps("tok").len(), 1);
     }
 
     fn taken_back(said: &str) -> AcpEvent {

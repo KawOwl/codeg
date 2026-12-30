@@ -2409,6 +2409,22 @@ pub enum ReadMark {
     Unread,
 }
 
+/// A message going back in the queue has no place in the old reply and
+/// no claim on the old turn. Keep the rest of its data (e.g. attachments).
+pub(super) fn clear_steer(
+    update: sea_orm::UpdateMany<timeline::Entity>,
+) -> sea_orm::UpdateMany<timeline::Entity> {
+    update
+        .col_expr(timeline::Column::TurnReplyId, Expr::value(None::<i32>))
+        .col_expr(timeline::Column::TurnStep, Expr::value(None::<i32>))
+        .col_expr(
+            timeline::Column::Data,
+            Expr::cust(
+                "CASE WHEN json_valid(data) THEN json_remove(data, '$.merged', '$.steer_claim') ELSE data END",
+            ),
+        )
+}
+
 /// Move owner rows to `to`, but only those still in `from` — so a row
 /// another path already settled keeps its state. Returns the rows moved.
 pub async fn move_owner_rows(
@@ -2430,6 +2446,9 @@ pub async fn move_owner_rows(
         .filter(timeline::Column::Id.is_in(ids.to_vec()))
         .filter(timeline::Column::Kind.eq(TimelineKind::Owner))
         .filter(timeline::Column::Status.is_in(from.to_vec()));
+    if to == OwnerStatus::Queued {
+        update = clear_steer(update);
+    }
     if let Some(b) = batch_id {
         update = update.col_expr(timeline::Column::BatchId, Expr::value(b));
     }
